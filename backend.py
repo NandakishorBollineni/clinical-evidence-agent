@@ -7,7 +7,7 @@ import faiss
 import httpx
 import numpy as np
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request as WebRequest
 from fastapi.responses import FileResponse
 from fastapi.middleware.cors import CORSMiddleware
 from langgraph.graph import StateGraph, START, END
@@ -17,6 +17,35 @@ from sklearn.feature_extraction.text import TfidfVectorizer
 ROOT = Path(__file__).resolve().parent
 load_dotenv(ROOT / '.env')
 DISCLAIMER = 'Research only. Published case reports are not clinical guidance or evidence of causality.'
+
+DAILY_MODEL_LIMIT = int(os.getenv('DAILY_MODEL_LIMIT', '20'))
+_usage = {'day': '', 'counts': {}}
+
+def _today() -> str:
+    return time.strftime('%Y-%m-%d', time.gmtime())
+
+def _reset_if_new_day() -> None:
+    day = _today()
+    if _usage['day'] != day:
+        _usage['day'] = day
+        _usage['counts'] = {}
+
+def model_calls_used(client_ip: str) -> int:
+    _reset_if_new_day()
+    return _usage['counts'].get(client_ip, 0)
+
+def take_model_call(client_ip: str) -> bool:
+    """Count one model call for this visitor. False means the daily cap is reached."""
+    _reset_if_new_day()
+    used = _usage['counts'].get(client_ip, 0)
+    if used >= DAILY_MODEL_LIMIT:
+        return False
+    _usage['counts'][client_ip] = used + 1
+    return True
+
+def client_ip_of(request: WebRequest) -> str:
+    forwarded = (request.headers.get('x-forwarded-for') or '').split(',')[0].strip()
+    return forwarded or (request.client.host if request.client else 'unknown')
 
 def clean(s: str) -> str:
     return re.sub(r'\s+', ' ', re.sub(r'<[^>]+>', ' ', s or '')).strip()
@@ -129,10 +158,16 @@ if origins: app.add_middleware(CORSMiddleware,allow_origins=origins,allow_creden
 def health(): return {'status':'ok','documents':len(corpus.docs),'vector_index':'FAISS IndexFlatIP / TF-IDF','llm_configured':bool(os.getenv('GEMINI_API_KEY')),'model':os.getenv('GEMINI_MODEL','gemini-2.5-flash-lite')}
 
 @app.post('/api/research', response_model=Result)
-def research(request: Request):
-    if len(request.query.strip())<3: raise HTTPException(422,'Enter a meaningful research topic.')
-    started=time.perf_counter(); state=graph.invoke(request.model_dump())
-    return Result(query=state['query'],mode=state['mode'],sources=state['sources'],claims=state.get('claims',[]),trace=state['trace'],citation_verified=bool(state['sources']) and all(c.source_id in {s.id for s in state['sources']} for c in state.get('claims',[])),warning=DISCLAIMER,elapsed_ms=round((time.perf_counter()-started)*1000,2))
+def research(body: Request, request: WebRequest):
+    if len(body.query.strip())<3: raise HTTPException(422,'Enter a meaningful research topic.')
+    started=time.perf_counter(); payload=body.model_dump(); notice=''
+    if payload['generate'] and os.getenv('GEMINI_API_KEY') and not take_model_call(client_ip_of(request)):
+        payload['generate']=False
+        notice='The AI summary was skipped for today: this visitor reached the daily model limit, so only the source excerpts are shown.'
+    state=graph.invoke(payload)
+    trace=list(state['trace'])
+    if notice: trace.append('Quota: daily model limit reached for this visitor; the model was not called.')
+    return Result(query=state['query'],mode=state['mode'],sources=state['sources'],claims=state.get('claims',[]),trace=trace,citation_verified=bool(state['sources']) and all(c.source_id in {s.id for s in state['sources']} for c in state.get('claims',[])),warning=DISCLAIMER+(' '+notice if notice else ''),elapsed_ms=round((time.perf_counter()-started)*1000,2))
 
 @app.get('/',include_in_schema=False)
 def ui(): return FileResponse(ROOT/'backend-ui.html')

@@ -55,6 +55,10 @@ All 30 returned excerpts in this four-query evaluation passed the exact-text gro
 - Case reports cannot establish causality or broad clinical recommendations.
 - No private clinical records, patient identifiers or API secrets should be entered.
 
+## Screenshot
+
+![The EvidenceLens research page: a research question, the corpus status and the execution trace.](docs/screenshot.png)
+
 ## Source and licence
 
 This repository is the public overview of the project: description, live demo and licence. The source code is private.
